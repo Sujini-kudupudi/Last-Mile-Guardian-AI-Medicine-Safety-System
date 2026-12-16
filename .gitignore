@@ -44,3 +44,9 @@ coverage
 
 # Misc
 *.pem
+
+# Local database
+/data/*.db*
+
+# Test screenshots
+/screenshots

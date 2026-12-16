@@ -1,419 +1,467 @@
-"use client"
+'use client'
 
-import { useEffect, useState } from "react"
-import Link from "next/link"
-import { ArrowLeft, AlertTriangle, ToggleLeft, ToggleRight, Bell, Loader2, Shield } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { MedicineCard } from "@/components/medicine-card"
-import { AlertBox } from "@/components/alert-box"
-import { VoiceButton } from "@/components/voice-button"
-import { HealthScore } from "@/components/health-score"
-import { AdherenceTracker } from "@/components/adherence-tracker"
-import { ConfidenceIndicator } from "@/components/confidence-indicator"
-import { RiskExplanation } from "@/components/risk-explanation"
-import type { Medicine, DrugIssue, AdherenceDay } from "@/lib/types"
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import Link from 'next/link'
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Bot,
+  CalendarCheck2,
+  CheckCircle2,
+  CircleAlert,
+  Clock3,
+  HeartHandshake,
+  Info,
+  Loader2,
+  Pill,
+  Plus,
+  RefreshCw,
+  ScanLine,
+  ShieldCheck,
+  Sparkles,
+  TrendingUp,
+  XCircle,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { DoseRow, markDoseTaken, undoDoseTaken } from '@/components/dose-row'
+import { VoiceReader } from '@/components/voice-reader'
+import { apiFetch } from '@/lib/client'
+import { relativeTime } from '@/lib/date'
+import { englishMedicineText, teluguMedicineText } from '@/lib/voice-text'
+import { cn } from '@/lib/utils'
+import type { DashboardData, DoseItem, Medicine } from '@/lib/types'
+import { SLOT_TIMES } from '@/lib/types'
 
-// Safety engine with explanations
-function checkDrugInteractions(medicines: Medicine[]): DrugIssue[] | null {
-  const names = medicines.map((m) => m.name.toLowerCase())
-  const issues: DrugIssue[] = []
-
-  if (names.includes("paracetamol") && names.includes("alcohol")) {
-    issues.push({
-      level: "danger",
-      message: "Paracetamol combined with alcohol can cause serious liver damage.",
-      explanation: "Both paracetamol and alcohol are processed by your liver. When taken together, they can overwhelm the liver and cause toxic buildup, leading to liver failure in severe cases.",
-    })
-  }
-
-  if (names.includes("ibuprofen") && names.includes("aspirin")) {
-    issues.push({
-      level: "warning",
-      message: "Ibuprofen and Aspirin together may increase risk of bleeding.",
-      explanation: "Both medications are NSAIDs that thin the blood. Combining them increases the risk of stomach bleeding and ulcers, especially in elderly patients.",
-    })
-  }
-
-  if (names.includes("metformin") && names.includes("alcohol")) {
-    issues.push({
-      level: "danger",
-      message: "Metformin with alcohol increases risk of lactic acidosis.",
-      explanation: "Alcohol interferes with how your body processes Metformin, which can lead to a dangerous buildup of lactic acid in your blood, causing muscle pain, weakness, and breathing difficulties.",
-    })
-  }
-
-  return issues.length ? issues : null
-}
-
-// Generate mock adherence data for the past 7 days
-function generateAdherenceData(): AdherenceDay[] {
-  const days: AdherenceDay[] = []
-  const today = new Date()
-  
-  for (let i = 6; i >= 0; i--) {
-    const date = new Date(today)
-    date.setDate(date.getDate() - i)
-    const total = 2
-    const completed = i === 0 ? 1 : i === 1 ? 2 : Math.floor(Math.random() * 3)
-    days.push({
-      date: date.toISOString().split("T")[0],
-      completed: Math.min(completed, total),
-      total,
-    })
-  }
-  
-  return days
+function scoreTone(score: number | null) {
+  if (score === null) return { ring: '#94a3b8', text: 'text-muted-foreground', label: 'No data yet', bg: 'bg-slate-100' }
+  if (score >= 85) return { ring: '#13a89e', text: 'text-teal-dark', label: 'On track', bg: 'bg-teal-soft' }
+  if (score >= 60) return { ring: '#d97706', text: 'text-amber-700', label: 'Needs attention', bg: 'bg-amber-50' }
+  return { ring: '#dc2626', text: 'text-red-700', label: 'Needs support', bg: 'bg-red-50' }
 }
 
 export default function DashboardPage() {
+  const [data, setData] = useState<DashboardData | null>(null)
   const [medicines, setMedicines] = useState<Medicine[]>([])
-  const [confidence, setConfidence] = useState(85)
-  const [interactionIssues, setInteractionIssues] = useState<DrugIssue[] | null>(null)
-  const [showExplanation, setShowExplanation] = useState(false)
-  const [caregiverMode, setCaregiverMode] = useState(false)
-  const [missedDoseAlert, setMissedDoseAlert] = useState(false)
-  const [language, setLanguage] = useState<"en-US" | "te-IN">("en-US")
-  const [completedDoses, setCompletedDoses] = useState(1)
-  const [adherenceData] = useState<AdherenceDay[]>(generateAdherenceData)
-  const [mcpLoading, setMcpLoading] = useState(false)
-  const [mcpConfidence, setMcpConfidence] = useState(94)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
 
-  useEffect(() => {
-    const storedMedicines = sessionStorage.getItem("medicines")
-    const storedConfidence = sessionStorage.getItem("confidence")
-    
-    if (storedMedicines) {
-      setMedicines(JSON.parse(storedMedicines))
-    }
-    if (storedConfidence) {
-      setConfidence(JSON.parse(storedConfidence))
+  const load = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setLoading(true)
+    setError(null)
+    try {
+      const [dashboard, meds] = await Promise.all([
+        apiFetch<DashboardData>('/api/dashboard'),
+        apiFetch<{ medicines: Medicine[] }>('/api/medicines'),
+      ])
+      setData(dashboard)
+      setMedicines(meds.medicines.filter((medicine) => medicine.active && medicine.frequency !== 'as_needed'))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load your dashboard.')
+    } finally {
+      setLoading(false)
     }
   }, [])
 
-  const handleSimulateConflict = async () => {
-    setMcpLoading(true)
-    setInteractionIssues(null)
-    setShowExplanation(false)
-    
-    // Simulate MCP analysis delay
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-    
-    const medicinesWithAlcohol: Medicine[] = [
-      ...medicines,
-      {
-        name: "Alcohol",
-        timing: "night",
-        food: "after",
-        instructions: "Consumed with dinner",
-        risk: "Dangerous",
-      },
-    ]
-    const issues = checkDrugInteractions(medicinesWithAlcohol)
-    setMcpConfidence(Math.floor(Math.random() * 10) + 90) // 90-99%
-    setInteractionIssues(issues)
-    setMcpLoading(false)
+  useEffect(() => {
+    void load(true)
+  }, [load])
+
+  const handleMark = async (dose: DoseItem) => {
+    setBusyKey(dose.key)
+    try {
+      await markDoseTaken(dose)
+      toast.success(`${dose.medicineName} marked as taken`)
+      await load()
+    } finally {
+      setBusyKey(null)
+    }
   }
 
-  const handleSimulateMissedDose = () => {
-    setMissedDoseAlert(true)
+  const handleUndo = async (dose: DoseItem) => {
+    setBusyKey(dose.key)
+    try {
+      await undoDoseTaken(dose)
+      toast.success(`${dose.medicineName} unmarked`)
+      await load()
+    } finally {
+      setBusyKey(null)
+    }
   }
 
-  const handleMarkComplete = () => {
-    setCompletedDoses((prev) => Math.min(prev + 1, medicines.length))
-  }
+  const greeting = useMemo(() => {
+    const hour = new Date().getHours()
+    if (hour < 12) return 'Good morning'
+    if (hour < 17) return 'Good afternoon'
+    return 'Good evening'
+  }, [])
 
-  // Calculate adherence rate
-  const adherenceRate = adherenceData.length > 0
-    ? Math.round(
-        (adherenceData.reduce((sum, d) => sum + d.completed, 0) /
-          adherenceData.reduce((sum, d) => sum + d.total, 0)) *
-          100
-      )
-    : 100
-
-  const riskCount = medicines.filter((m) => m.risk !== "Safe").length
-
-  if (medicines.length === 0) {
+  if (loading) {
     return (
-      <main className="min-h-screen p-4 md:p-8 bg-gradient-subtle">
-        <div className="max-w-2xl mx-auto text-center py-12">
-          <h1 className="text-2xl font-bold text-foreground mb-4">
-            No Medicines Found
-          </h1>
-          <p className="text-muted-foreground mb-6">
-            Please upload and analyze a prescription first.
-          </p>
-          <Link href="/">
-            <Button size="lg" className="h-14 text-lg">
-              <ArrowLeft className="h-5 w-5 mr-2" />
-              Go to Upload
-            </Button>
-          </Link>
+      <div className="space-y-6" aria-busy="true" aria-label="Loading dashboard">
+        <div className="h-28 animate-pulse rounded-2xl bg-white/70" />
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {[0, 1, 2, 3].map((item) => (
+            <div key={item} className="h-32 animate-pulse rounded-2xl bg-white/70" />
+          ))}
         </div>
-      </main>
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[1.55fr_1fr]">
+          <div className="h-96 animate-pulse rounded-2xl bg-white/70" />
+          <div className="h-96 animate-pulse rounded-2xl bg-white/70" />
+        </div>
+      </div>
     )
   }
 
-  // Group medicines by timing
-  const morningMeds = medicines.filter((m) => m.timing === "morning")
-  const afternoonMeds = medicines.filter((m) => m.timing === "afternoon")
-  const nightMeds = medicines.filter((m) => m.timing === "night")
+  if (error || !data) {
+    return (
+      <div className="surface-card mx-auto max-w-lg p-8 text-center">
+        <span className="mx-auto flex size-14 items-center justify-center rounded-2xl bg-red-50 text-red-600"><XCircle className="size-7" /></span>
+        <h2 className="mt-4 text-xl font-extrabold text-navy">We could not load your dashboard</h2>
+        <p className="mt-2 text-muted-foreground">{error ?? 'Please try again.'}</p>
+        <button onClick={() => void load(true)} className="mt-5 inline-flex h-11 items-center gap-2 rounded-xl bg-navy px-5 text-sm font-bold text-white">
+          <RefreshCw className="size-4" /> Try again
+        </button>
+      </div>
+    )
+  }
+
+  const { counts, adherence } = data
+  const tone = scoreTone(adherence.score)
+  const firstName = data.user.name.split(' ')[0]
+  const formattedToday = new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+    new Date(`${data.today}T12:00:00Z`)
+  )
+  const progress = counts.total > 0 ? Math.round((counts.taken / counts.total) * 100) : 0
+  const circumference = 2 * Math.PI * 42
+  const dayLetters = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
 
   return (
-    <main className="min-h-screen p-4 md:p-8 pb-24 bg-gradient-subtle">
-      <div className="max-w-2xl mx-auto">
-        <header className="mb-6">
-          <Link
-            href="/"
-            className="inline-flex items-center text-muted-foreground hover:text-foreground transition-colors mb-4"
-          >
-            <ArrowLeft className="h-4 w-4 mr-2" />
-            Back to Upload
-          </Link>
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h1 className="text-3xl md:text-4xl font-bold text-foreground">
-                {"Today's Medicine Plan"}
-              </h1>
-              <p className="mt-2 text-lg text-muted-foreground">
-                Follow this schedule to stay safe
-              </p>
-            </div>
-            <ConfidenceIndicator confidence={confidence} />
-          </div>
-        </header>
-
-        {/* Health Score & Progress */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-          <HealthScore adherenceRate={adherenceRate} riskCount={riskCount} />
-          
-          {/* Progress Tracker */}
-          <div className="bg-card border border-border rounded-xl p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <span className="font-medium text-foreground">Today&apos;s Progress</span>
-              <span className="text-lg font-semibold text-primary">
-                {completedDoses} of {medicines.length}
-              </span>
-            </div>
-            <div className="h-3 bg-muted rounded-full overflow-hidden">
-              <div
-                className="h-full bg-safe transition-all duration-300"
-                style={{ width: `${(completedDoses / medicines.length) * 100}%` }}
-              />
-            </div>
-            <p className="mt-2 text-sm text-muted-foreground">
-              {completedDoses === medicines.length
-                ? "All doses completed!"
-                : `${medicines.length - completedDoses} doses remaining`}
+    <div className="space-y-6">
+      {/* Welcome */}
+      <section className="relative overflow-hidden rounded-3xl border border-border bg-white p-5 shadow-[0_18px_45px_-36px_rgba(16,36,58,0.5)] sm:p-7">
+        <div className="pointer-events-none absolute -top-24 -right-16 size-64 rounded-full bg-teal/10 blur-2xl" aria-hidden="true" />
+        <div className="relative flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
+          <div>
+            <p className="text-xs font-bold tracking-[0.12em] text-teal-dark uppercase">{formattedToday}</p>
+            <h2 className="mt-2 font-display text-2xl font-extrabold text-navy sm:text-[1.9rem]">
+              {greeting}, {firstName}.
+            </h2>
+            <p className="mt-2 max-w-2xl text-[0.98rem] leading-relaxed text-muted-foreground">
+              {counts.total === 0
+                ? 'You have no doses scheduled for today. Add a medicine or upload a prescription to build your plan.'
+                : counts.missed > 0
+                  ? `You have marked ${counts.taken} of ${counts.total} doses today. ${counts.missed} dose${counts.missed === 1 ? '' : 's'} passed without a mark — check the list below.`
+                  : counts.upcoming === 0
+                    ? `All ${counts.total} doses for today are marked as taken. Well done.`
+                    : `You have marked ${counts.taken} of ${counts.total} doses today. ${counts.upcoming} still to come.`}
             </p>
           </div>
+          <div className="flex flex-wrap gap-2">
+            <Link href="/dashboard/medicines?new=1" className="inline-flex h-11 items-center gap-2 rounded-xl bg-navy px-4 text-sm font-bold text-white transition-colors hover:bg-navy/90">
+              <Plus className="size-4" /> Add medicine
+            </Link>
+            <Link href="/dashboard/prescriptions" className="inline-flex h-11 items-center gap-2 rounded-xl border border-border bg-white px-4 text-sm font-bold text-navy transition-colors hover:bg-teal-soft">
+              <ScanLine className="size-4" /> Upload prescription
+            </Link>
+            <Link href="/dashboard/safety" className="inline-flex h-11 items-center gap-2 rounded-xl border border-border bg-white px-4 text-sm font-bold text-navy transition-colors hover:bg-teal-soft">
+              <ShieldCheck className="size-4" /> Check safety
+            </Link>
+            <Link href="/dashboard/assistant" className="inline-flex h-11 items-center gap-2 rounded-xl border border-border bg-white px-4 text-sm font-bold text-navy transition-colors hover:bg-teal-soft">
+              <Bot className="size-4" /> Ask assistant
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      {/* Stat cards */}
+      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Today's summary">
+        <div className="surface-card p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-muted-foreground">Today&apos;s progress</span>
+            <span className="flex size-9 items-center justify-center rounded-xl bg-teal-soft text-teal-dark"><CheckCircle2 className="size-4.5" /></span>
+          </div>
+          <p className="mt-3 font-display text-3xl font-extrabold text-navy">{counts.taken}<span className="text-lg font-bold text-muted-foreground"> / {counts.total}</span></p>
+          <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} aria-label="Today's dose completion">
+            <div className="h-full rounded-full bg-teal transition-[width] duration-500" style={{ width: `${progress}%` }} />
+          </div>
+          <p className="mt-2 text-xs font-medium text-muted-foreground">{counts.total === 0 ? 'No doses scheduled today' : `${progress}% of today's doses marked as taken`}</p>
+        </div>
+        <div className="surface-card p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-muted-foreground">Adherence score (7 days)</span>
+            <span className="flex size-9 items-center justify-center rounded-xl bg-teal-soft text-teal-dark"><TrendingUp className="size-4.5" /></span>
+          </div>
+          <p className={cn('mt-3 font-display text-3xl font-extrabold', tone.text)}>{adherence.score === null ? '—' : `${adherence.score}%`}</p>
+          <p className="mt-2 text-xs font-medium text-muted-foreground">
+            {adherence.score === null ? 'Add scheduled medicines to start tracking' : `${adherence.taken} of ${adherence.eligible} due doses marked as taken`}
+          </p>
+        </div>
+        <div className={cn('surface-card p-5', counts.missed > 0 && 'border-red-200')}>
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-muted-foreground">Missed doses today</span>
+            <span className={cn('flex size-9 items-center justify-center rounded-xl', counts.missed > 0 ? 'bg-red-50 text-red-600' : 'bg-muted text-muted-foreground')}><CircleAlert className="size-4.5" /></span>
+          </div>
+          <p className={cn('mt-3 font-display text-3xl font-extrabold', counts.missed > 0 ? 'text-red-700' : 'text-navy')}>{counts.missed}</p>
+          <p className="mt-2 text-xs font-medium text-muted-foreground">{counts.missed > 0 ? 'Mark as taken if you took it. Do not double the next dose.' : 'No missed doses recorded today'}</p>
+        </div>
+        <div className="surface-card p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-muted-foreground">Upcoming doses today</span>
+            <span className="flex size-9 items-center justify-center rounded-xl bg-amber-50 text-amber-700"><Clock3 className="size-4.5" /></span>
+          </div>
+          <p className="mt-3 font-display text-3xl font-extrabold text-navy">{counts.upcoming}</p>
+          <p className="mt-2 text-xs font-medium text-muted-foreground">{counts.upcoming > 0 ? 'Still to come today' : counts.total === 0 ? 'Nothing scheduled' : 'No more doses left today'}</p>
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[1.55fr_1fr]">
+        {/* Left column */}
+        <div className="min-w-0 space-y-5">
+          {/* Today's schedule */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="today-schedule-heading">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 id="today-schedule-heading" className="font-display text-xl font-extrabold text-navy">Today&apos;s medicine schedule</h2>
+                <p className="mt-1 text-sm text-muted-foreground">Mark each dose as you take it. A dose counts as missed one hour after its time if it is not marked.</p>
+              </div>
+              {medicines.length > 0 && (
+                <VoiceReader
+                  compact
+                  defaultLanguage={data.user.language}
+                  getEnglishText={() => englishMedicineText(medicines)}
+                  getTeluguText={() => teluguMedicineText(medicines)}
+                />
+              )}
+            </div>
+
+            {data.todayDoses.length === 0 ? (
+              <div className="mt-5 rounded-2xl border border-dashed border-border bg-[#f8fafc] p-8 text-center">
+                <span className="mx-auto flex size-14 items-center justify-center rounded-2xl bg-teal-soft text-teal-dark"><Pill className="size-6" /></span>
+                <h3 className="mt-4 text-lg font-bold text-navy">No doses scheduled for today</h3>
+                <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
+                  Add a medicine with a time of day, or upload a prescription. Only medicines that are active and due today appear here.
+                </p>
+                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                  <Link href="/dashboard/medicines?new=1" className="inline-flex h-11 items-center gap-2 rounded-xl bg-navy px-4 text-sm font-bold text-white"><Plus className="size-4" /> Add your first medicine</Link>
+                  <Link href="/dashboard/prescriptions" className="inline-flex h-11 items-center gap-2 rounded-xl border border-border bg-white px-4 text-sm font-bold text-navy"><ScanLine className="size-4" /> Upload prescription</Link>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-5 space-y-3">
+                {(['morning', 'afternoon', 'evening', 'night'] as const).map((slot) => {
+                  const slotDoses = data.todayDoses.filter((dose) => dose.slot === slot)
+                  if (slotDoses.length === 0) return null
+                  return (
+                    <div key={slot}>
+                      <div className="mb-2 flex items-center gap-2">
+                        <span className="text-xs font-bold tracking-[0.1em] text-muted-foreground uppercase">{slot} · {SLOT_TIMES[slot]}</span>
+                        <span className="h-px flex-1 bg-border" />
+                      </div>
+                      <div className="space-y-2.5">
+                        {slotDoses.map((dose) => (
+                          <DoseRow key={dose.key} dose={dose} busy={busyKey === dose.key} onMarkTaken={handleMark} onUndo={handleUndo} />
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Weekly adherence chart */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="weekly-adherence-heading">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 id="weekly-adherence-heading" className="font-display text-xl font-extrabold text-navy">Weekly adherence</h2>
+                <p className="mt-1 text-sm text-muted-foreground">Taken doses compared with due doses over the last 7 days.</p>
+              </div>
+              <Link href="/dashboard/adherence" className="inline-flex items-center gap-1.5 text-sm font-bold text-teal-dark hover:underline">Full history <ArrowRight className="size-4" /></Link>
+            </div>
+            <div className="mt-6 flex h-44 items-end gap-2 sm:gap-4">
+              {adherence.days.map((day) => {
+                const pct = day.percentage
+                const barHeight = pct === null ? 4 : Math.max(6, pct)
+                const weekday = dayLetters[new Date(`${day.date}T12:00:00Z`).getUTCDay()]
+                return (
+                  <div key={day.date} className="flex h-full flex-1 flex-col items-center justify-end gap-2" title={`${day.date}: ${pct === null ? 'no due doses' : `${pct}% (${day.taken}/${day.eligible})`}`}>
+                    <span className="text-xs font-bold text-navy">{pct === null ? '—' : `${pct}%`}</span>
+                    <div className="flex h-28 w-full max-w-12 items-end rounded-t-xl bg-[#eef3f6]" aria-hidden="true">
+                      <div
+                        className={cn('w-full rounded-t-xl transition-[height] duration-500', pct === null ? 'bg-slate-300' : pct >= 85 ? 'bg-teal' : pct >= 60 ? 'bg-amber-400' : 'bg-red-400')}
+                        style={{ height: `${barHeight}%` }}
+                      />
+                    </div>
+                    <span className="text-xs font-semibold text-muted-foreground">{weekday}</span>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 text-xs font-medium text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-full bg-teal" /> 85% or more</span>
+              <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-full bg-amber-400" /> 60–84%</span>
+              <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-full bg-red-400" /> Below 60%</span>
+              <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-full bg-slate-300" /> No due doses</span>
+            </div>
+          </section>
+
+          {/* Upcoming doses */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="upcoming-heading">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 id="upcoming-heading" className="font-display text-xl font-extrabold text-navy">Upcoming doses</h2>
+                <p className="mt-1 text-sm text-muted-foreground">The next scheduled doses from today onward.</p>
+              </div>
+              <CalendarCheck2 className="size-5 text-teal-dark" />
+            </div>
+            {data.upcomingDoses.length === 0 ? (
+              <p className="mt-5 rounded-xl border border-dashed border-border bg-[#f8fafc] px-4 py-5 text-sm text-muted-foreground">
+                No upcoming doses in the next 7 days. This can happen when medicines have no times set, have ended, or are marked only when needed.
+              </p>
+            ) : (
+              <ul className="mt-4 divide-y divide-border">
+                {data.upcomingDoses.map((dose) => (
+                  <li key={dose.key} className="flex flex-wrap items-center justify-between gap-2 py-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[#eef4f7] text-navy"><Clock3 className="size-4" /></span>
+                      <div className="min-w-0">
+                        <p className="truncate text-[0.95rem] font-bold text-navy">{dose.medicineName}{dose.dosage ? ` ${dose.dosage}` : ''}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {new Intl.DateTimeFormat('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(`${dose.date}T12:00:00Z`))} · {dose.slot} · {dose.time}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-800">Upcoming</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
         </div>
 
-        {/* Adherence Tracker */}
-        <div className="mb-6">
-          <AdherenceTracker days={adherenceData} />
-        </div>
-
-        {/* MCP Loading State */}
-        {mcpLoading && (
-          <div className="mb-6 bg-primary/5 border-2 border-primary/20 rounded-xl p-6">
-            <div className="flex items-center gap-4">
-              <div className="p-3 bg-primary/10 rounded-full">
-                <Shield className="h-6 w-6 text-primary animate-pulse" />
+        {/* Right column */}
+        <div className="min-w-0 space-y-5">
+          {/* Adherence score */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="score-heading">
+            <h2 id="score-heading" className="font-display text-lg font-extrabold text-navy">Health adherence score</h2>
+            <div className="mt-4 flex items-center gap-5">
+              <div className="relative size-28 shrink-0">
+                <svg viewBox="0 0 100 100" className="size-28 -rotate-90" role="img" aria-label={adherence.score === null ? 'Adherence score not available' : `Adherence score ${adherence.score} percent`}>
+                  <circle cx="50" cy="50" r="42" fill="none" stroke="#e8eef2" strokeWidth="9" />
+                  <circle
+                    cx="50"
+                    cy="50"
+                    r="42"
+                    fill="none"
+                    stroke={tone.ring}
+                    strokeWidth="9"
+                    strokeLinecap="round"
+                    strokeDasharray={`${((adherence.score ?? 0) / 100) * circumference} ${circumference}`}
+                  />
+                </svg>
+                <div className="absolute inset-0 flex flex-col items-center justify-center">
+                  <span className={cn('font-display text-2xl font-extrabold', tone.text)}>{adherence.score === null ? '—' : adherence.score}</span>
+                  <span className="text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">of 100</span>
+                </div>
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <Loader2 className="h-5 w-5 animate-spin text-primary" />
-                  <span className="font-semibold text-foreground">
-                    Checking interactions via MCP...
-                  </span>
-                </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  Analyzing drug combinations for safety
+                <span className={cn('inline-flex rounded-full px-2.5 py-1 text-xs font-bold', tone.bg, tone.text)}>{tone.label}</span>
+                <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                  Based only on doses you marked as taken in the last 7 days. It is not a medical assessment.
                 </p>
               </div>
             </div>
-          </div>
-        )}
-
-        {/* Alerts Section */}
-        {interactionIssues && !showExplanation && !mcpLoading && (
-          <div className="mb-6">
-            <AlertBox
-              issues={interactionIssues}
-              confidence={mcpConfidence}
-              onClose={() => setInteractionIssues(null)}
-              onShowExplanation={() => setShowExplanation(true)}
-            />
-          </div>
-        )}
-
-        {/* Risk Explanation Panel */}
-        {showExplanation && interactionIssues && (
-          <div className="mb-6">
-            <RiskExplanation
-              issues={interactionIssues}
-              onClose={() => setShowExplanation(false)}
-            />
-          </div>
-        )}
-
-        {/* Missed Dose Alert */}
-        {missedDoseAlert && (
-          <div className="mb-6 bg-amber-50 border-2 border-amber-400 rounded-xl p-5 animate-shake">
-            <div className="flex items-start gap-4">
-              <div className="p-3 bg-amber-100 rounded-full">
-                <Bell className="h-6 w-6 text-amber-600" />
-              </div>
-              <div className="flex-1">
-                <h4 className="text-lg font-semibold text-amber-900">
-                  Missed dose detected
-                </h4>
-                <p className="mt-1 text-amber-800">
-                  Caregiver has been notified
-                </p>
-              </div>
-              <button
-                onClick={() => setMissedDoseAlert(false)}
-                className="text-amber-600 hover:text-amber-800 font-medium"
-              >
-                Dismiss
-              </button>
+            <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl bg-[#f8fafc] p-3 text-center">
+              <div><p className="font-display text-lg font-extrabold text-teal-dark">{counts.taken}</p><p className="text-[0.68rem] font-semibold text-muted-foreground">Taken today</p></div>
+              <div><p className="font-display text-lg font-extrabold text-navy">{data.activeMedicines}</p><p className="text-[0.68rem] font-semibold text-muted-foreground">Active medicines</p></div>
+              <div><p className="font-display text-lg font-extrabold text-amber-700">{counts.upcoming}</p><p className="text-[0.68rem] font-semibold text-muted-foreground">Due later today</p></div>
             </div>
-          </div>
-        )}
+          </section>
 
-        {/* Medicine Cards grouped by timing */}
-        <div className="space-y-6 mb-6">
-          {morningMeds.length > 0 && (
-            <div>
-              <h2 className="text-lg font-semibold text-foreground mb-3 flex items-center gap-2">
-                <span className="text-amber-500">☀️</span>
-                <span>Morning</span>
-              </h2>
-              <div className="space-y-4">
-                {morningMeds.map((medicine, index) => (
-                  <MedicineCard
-                    key={`morning-${index}`}
-                    medicine={medicine}
-                    onMarkComplete={handleMarkComplete}
-                  />
+          {/* Safety alerts */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="safety-alerts-heading">
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="safety-alerts-heading" className="font-display text-lg font-extrabold text-navy">Medicine safety alerts</h2>
+              <ShieldCheck className="size-5 text-teal-dark" />
+            </div>
+            {data.safetyAlerts.length === 0 ? (
+              <div className="mt-4 flex items-start gap-3 rounded-xl bg-teal-soft/60 p-3.5">
+                <Sparkles className="mt-0.5 size-4.5 shrink-0 text-teal-dark" />
+                <p className="text-sm leading-relaxed text-teal-dark">No safety alerts right now. Run a safety check when you add a new medicine.</p>
+              </div>
+            ) : (
+              <ul className="mt-4 space-y-2.5">
+                {data.safetyAlerts.map((alert, index) => (
+                  <li
+                    key={index}
+                    className={cn(
+                      'rounded-xl border p-3.5',
+                      alert.level === 'danger' ? 'border-red-200 bg-red-50' : alert.level === 'warning' ? 'border-amber-200 bg-amber-50' : 'border-border bg-[#f8fafc]'
+                    )}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {alert.level === 'danger' ? <AlertTriangle className="mt-0.5 size-4.5 shrink-0 text-red-700" /> : alert.level === 'warning' ? <CircleAlert className="mt-0.5 size-4.5 shrink-0 text-amber-700" /> : <Info className="mt-0.5 size-4.5 shrink-0 text-muted-foreground" />}
+                      <div>
+                        <p className={cn('text-sm font-bold', alert.level === 'danger' ? 'text-red-900' : alert.level === 'warning' ? 'text-amber-900' : 'text-navy')}>{alert.title}</p>
+                        <p className={cn('mt-1 text-xs leading-relaxed', alert.level === 'danger' ? 'text-red-800' : alert.level === 'warning' ? 'text-amber-800' : 'text-muted-foreground')}>{alert.detail}</p>
+                      </div>
+                    </div>
+                  </li>
                 ))}
-              </div>
-            </div>
-          )}
+              </ul>
+            )}
+            <Link href="/dashboard/safety" className="mt-4 inline-flex items-center gap-1.5 text-sm font-bold text-teal-dark hover:underline">
+              Open safety checker <ArrowRight className="size-4" />
+            </Link>
+          </section>
 
-          {afternoonMeds.length > 0 && (
-            <div>
-              <h2 className="text-lg font-semibold text-foreground mb-3 flex items-center gap-2">
-                <span className="text-sky-500">🌤️</span>
-                <span>Afternoon</span>
-              </h2>
-              <div className="space-y-4">
-                {afternoonMeds.map((medicine, index) => (
-                  <MedicineCard
-                    key={`afternoon-${index}`}
-                    medicine={medicine}
-                    onMarkComplete={handleMarkComplete}
-                  />
+          {/* Caregiver */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="caregiver-card-heading">
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="caregiver-card-heading" className="font-display text-lg font-extrabold text-navy">Caregiver</h2>
+              <HeartHandshake className="size-5 text-teal-dark" />
+            </div>
+            <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
+              {data.caregiver.configured
+                ? data.caregiver.alertsEnabled
+                  ? data.caregiver.unreadAlerts > 0
+                    ? `${data.caregiver.unreadAlerts} missed-dose alert${data.caregiver.unreadAlerts === 1 ? '' : 's'} recorded for caregiver review. No message has been sent automatically.`
+                    : 'A caregiver is saved and alerts are on. There are no new missed-dose records.'
+                  : 'A caregiver is saved, but missed-dose alerts are turned off.'
+                : 'No caregiver saved yet. Add a trusted contact so missed doses are easy to review together.'}
+            </p>
+            <Link href="/dashboard/caregiver" className="mt-4 inline-flex items-center gap-1.5 text-sm font-bold text-teal-dark hover:underline">
+              {data.caregiver.configured ? 'Open caregiver view' : 'Add a caregiver'} <ArrowRight className="size-4" />
+            </Link>
+          </section>
+
+          {/* Recent activity */}
+          <section className="surface-card p-5 sm:p-6" aria-labelledby="activity-heading">
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="activity-heading" className="font-display text-lg font-extrabold text-navy">Recent activity</h2>
+              <Activity className="size-5 text-teal-dark" />
+            </div>
+            {data.recentActivity.length === 0 ? (
+              <p className="mt-4 text-sm text-muted-foreground">No activity yet. Actions such as adding a medicine or marking a dose will appear here.</p>
+            ) : (
+              <ul className="mt-4 space-y-3.5">
+                {data.recentActivity.slice(0, 6).map((item) => (
+                  <li key={item.id} className="flex gap-3">
+                    <span className="mt-1.5 size-2 shrink-0 rounded-full bg-teal" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-bold text-navy">{item.title}</p>
+                      {item.detail && <p className="truncate text-xs text-muted-foreground">{item.detail}</p>}
+                      <p className="mt-0.5 text-[0.68rem] font-medium text-muted-foreground/80">{relativeTime(item.created_at)}</p>
+                    </div>
+                  </li>
                 ))}
-              </div>
-            </div>
-          )}
-
-          {nightMeds.length > 0 && (
-            <div>
-              <h2 className="text-lg font-semibold text-foreground mb-3 flex items-center gap-2">
-                <span className="text-indigo-500">🌙</span>
-                <span>Night</span>
-              </h2>
-              <div className="space-y-4">
-                {nightMeds.map((medicine, index) => (
-                  <MedicineCard
-                    key={`night-${index}`}
-                    medicine={medicine}
-                    onMarkComplete={handleMarkComplete}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Caregiver Mode Toggle */}
-        <div className="bg-card border border-border rounded-xl p-4 mb-6 shadow-sm">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="font-semibold text-foreground">Enable Caregiver Mode</h3>
-              {caregiverMode && (
-                <p className="text-sm text-safe font-medium mt-1">
-                  Caregiver monitoring active
-                </p>
-              )}
-            </div>
-            <button
-              onClick={() => setCaregiverMode(!caregiverMode)}
-              className="text-primary hover:text-primary/80 transition-colors"
-              aria-label={caregiverMode ? "Disable caregiver mode" : "Enable caregiver mode"}
-            >
-              {caregiverMode ? (
-                <ToggleRight className="h-10 w-10" />
-              ) : (
-                <ToggleLeft className="h-10 w-10 text-muted-foreground" />
-              )}
-            </button>
-          </div>
-          {caregiverMode && (
-            <div className="mt-4">
-              <Button
-                onClick={handleSimulateMissedDose}
-                variant="outline"
-                size="lg"
-                className="w-full h-12 text-base"
-              >
-                Simulate Missed Dose
-              </Button>
-            </div>
-          )}
-        </div>
-
-        {/* Language Toggle */}
-        <div className="bg-card border border-border rounded-xl p-4 mb-6 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="font-medium text-foreground">Voice Language</span>
-            <div className="flex gap-2">
-              <Button
-                variant={language === "en-US" ? "default" : "outline"}
-                size="sm"
-                onClick={() => setLanguage("en-US")}
-              >
-                English
-              </Button>
-              <Button
-                variant={language === "te-IN" ? "default" : "outline"}
-                size="sm"
-                onClick={() => setLanguage("te-IN")}
-              >
-                Telugu
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        {/* Actions */}
-        <div className="flex flex-col sm:flex-row gap-4">
-          <VoiceButton medicines={medicines} language={language} />
-          <Button
-            onClick={handleSimulateConflict}
-            size="lg"
-            variant="destructive"
-            className="h-14 px-6 text-lg gap-3"
-          >
-            <AlertTriangle className="h-6 w-6" />
-            Simulate Wrong Combination
-          </Button>
+              </ul>
+            )}
+          </section>
         </div>
       </div>
-    </main>
+    </div>
   )
 }
